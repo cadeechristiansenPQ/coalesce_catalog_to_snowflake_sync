@@ -30,7 +30,7 @@ def fetch_snowflake_tables(client: CatalogAPIClient, warehouse_id: str, limit: i
                 warehouseId: $warehouseId
             }
             pagination: {
-                nbPer: $limit
+                nbPerPage: $limit
                 page: $page
             }
         ) {
@@ -96,13 +96,13 @@ def fetch_table_by_id(client: CatalogAPIClient, table_id: str) -> Optional[Dict]
         Table object if found, None otherwise
     """
     query = """
-    query GetTableById($tableIds: [String!], $page: Int!, $Size: Int!) {
+    query GetTableById($tableIds: [String!], $page: Int!, $pageSize: Int!) {
         getTables(
             scope: {
                 ids: $tableIds
             }
             pagination: {
-                nbPer: $pageSize
+                nbPerPage: $pageSize
                 page: $page
             }
         ) {
