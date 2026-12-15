@@ -9,6 +9,8 @@ from pathlib import Path
 from datetime import datetime
 from typing import Any, Dict, List
 
+from .generate_sql import get_sync_description
+
 logger = logging.getLogger(__name__)
 
 
@@ -122,7 +124,7 @@ def save_results(
             f.write("=" * 60 + "\n\n")
             f.write(f"Generated: {datetime.now().isoformat()}\n\n")
             f.write(f"Tables found: {len(snowflake_tables)}\n")
-            f.write(f"Tables with tagged columns: {len(catalog_columns)}\n")
+            f.write(f"Tables with tags or descriptions: {len(catalog_columns)}\n")
 
             # Count SQL statements
             if sql_statements:
@@ -141,18 +143,30 @@ def save_results(
                 f.write(f"Tables with removed tags: {tag_stats.get('removed_table_tags', 0)}\n")
                 f.write(f"Columns with removed tags: {tag_stats.get('removed_column_tags', 0)}\n")
 
+                f.write("\nDescription Change Statistics:\n")
+                f.write("-" * 40 + "\n")
+                f.write(f"New table descriptions: {tag_stats.get('new_table_descriptions', 0)}\n")
+                f.write(f"Modified table descriptions: {tag_stats.get('modified_table_descriptions', 0)}\n")
+                f.write(f"Removed table descriptions: {tag_stats.get('removed_table_descriptions', 0)}\n")
+                f.write(f"New column descriptions: {tag_stats.get('new_column_descriptions', 0)}\n")
+                f.write(f"Modified column descriptions: {tag_stats.get('modified_column_descriptions', 0)}\n")
+                f.write(f"Removed column descriptions: {tag_stats.get('removed_column_descriptions', 0)}\n")
+
             # Count statements in unified file if provided
             if unified_sql_content:
                 unified_lines = unified_sql_content.split('\n')
-                drop_count = len([s for s in unified_lines if "UNSET TAG" in s])
-                set_count = len([s for s in unified_lines if "SET TAG" in s])
+                statement_lines = [s for s in unified_lines if not s.lstrip().startswith("--")]
+                drop_count = len([s for s in statement_lines if "UNSET TAG" in s])
+                set_count = len([s for s in statement_lines if "SET TAG" in s and "UNSET TAG" not in s])
                 f.write(f"DROP TAG statements in unified file: {drop_count}\n")
                 f.write(f"SET TAG statements in unified file: {set_count}\n")
+                comment_count = len([s for s in unified_lines if s.startswith("COMMENT ON")])
+                f.write(f"COMMENT statements in unified file: {comment_count}\n")
 
             f.write("\n")
 
             if catalog_columns:
-                f.write("Tables with tags:\n")
+                f.write("Tables with tags or descriptions:\n")
                 f.write("-" * 40 + "\n")
                 for table_id, table_data in catalog_columns.items():
                     table = table_data.get("table", {})
@@ -161,7 +175,8 @@ def save_results(
                     database = schema.get("database", {})
                     full_name = f"{database.get('name')}.{schema.get('name')}.{table.get('name')}"
                     f.write(f"• {full_name}\n")
-                    f.write(f"  Columns with tags: {len(columns)}\n")
+                    f.write(f"  Columns with tags: {sum(1 for c in columns if c.get('tagEntities'))}\n")
+                    f.write(f"  Columns with descriptions: {sum(1 for c in columns if get_sync_description(c))}\n")
 
         logger.info(f"✓ Summary report saved to: {report_file}")
         output_files["report_file"] = str(report_file)
