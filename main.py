@@ -6,7 +6,9 @@ This script orchestrates the complete workflow by importing and using modular co
 1. Fetches Snowflake tables with tags
 2. Gets catalog columns for those tables
 3. Generates SQL ALTER statements to apply tags in Snowflake
-4. Generates a unified changes file with DROP statements first, then SET statements
+4. Generates COMMENT statements to apply Catalog descriptions to tables, views and columns
+5. Generates a unified changes file with DROP statements first, then SET statements,
+   then description COMMENT statements
 
 Change Tracking:
     Change tracking (changes_since_last_full_run_*.sql) is generated automatically on full runs.
@@ -22,6 +24,7 @@ Example:
     python main.py --table-id 0012a8fb-644f-466e-bba8-bbc0c6fbc109  # Process specific table only
     python main.py --limit 5                                          # Test with 5 tables
     python main.py --force-all                                        # Treat all tags as NEW (ignore history)
+    python main.py --skip-descriptions                                # Tags only, no description COMMENTs
 """
 
 import os
@@ -36,6 +39,7 @@ from dotenv import load_dotenv
 # Import our modules
 from catalog_to_snowflake import (
     CatalogAPIClient,
+    configure_descriptions,
     get_snowflake_warehouse_ids,
     get_all_snowflake_tables,
     fetch_table_by_id,
@@ -90,7 +94,7 @@ def main():
     """Main orchestration function"""
 
     parser = argparse.ArgumentParser(
-        description='Synchronize Catalog tags to Snowflake',
+        description='Synchronize Catalog tags and descriptions to Snowflake',
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog="""
 Examples:
@@ -110,6 +114,12 @@ Examples:
   python main.py --limit 5
 
   OTHER OPTIONS:
+  # Tags only (skip description COMMENT statements)
+  python main.py --skip-descriptions
+
+  # Skip AI-generated Catalog descriptions
+  python main.py --skip-generated-descriptions
+
   # Custom output directory
   python main.py --output-dir ./output
         """
@@ -128,8 +138,18 @@ Examples:
                        help='Directory for log files (default: logs)')
     parser.add_argument('--force-all', action='store_true',
                        help='Force generate all tags as NEW regardless of sync history')
+    parser.add_argument('--skip-descriptions', action='store_true',
+                       help='Do not sync Catalog descriptions (tags only)')
+    parser.add_argument('--skip-generated-descriptions', action='store_true',
+                       help='Do not sync descriptions that Catalog generated with AI')
 
     args = parser.parse_args()
+
+    # Configure description syncing before any catalog data is fetched
+    configure_descriptions(
+        enabled=not args.skip_descriptions,
+        include_generated=not args.skip_generated_descriptions
+    )
 
     # Setup logging
     logger = setup_logging(args.log_dir)
@@ -163,6 +183,8 @@ Examples:
         logger.info("COALESCE CATALOG TO SNOWFLAKE SYNC")
         logger.info("=" * 60)
         logger.info(f"Start time: {datetime.now().isoformat()}")
+        logger.info(f"Description sync: {'OFF' if args.skip_descriptions else 'ON'}"
+                    f"{' (excluding AI-generated)' if (not args.skip_descriptions and args.skip_generated_descriptions) else ''}")
 
         # Initialize API client
         client = CatalogAPIClient(api_token, api_url)
@@ -246,7 +268,7 @@ Examples:
         )
 
         if not catalog_columns:
-            logger.warning("No tables with tagged columns found")
+            logger.warning("No tables with tags or descriptions found")
             sql_statements = ""
         else:
             # Step 4: Generate SQL statements
@@ -277,23 +299,36 @@ Examples:
             logger.info("=" * 60)
             logger.info("Treating all current tags as NEW - no comparison with previous runs")
 
-            # Generate all tags as NEW tags in unified format
+            # Generate all tags (and descriptions) as NEW in unified format
             from catalog_to_snowflake.compute_changes import create_new_tags_sql
+            from catalog_to_snowflake.generate_sql import extract_descriptions
             new_sql_content = create_new_tags_sql(catalog_columns, previous_timestamp="N/A (forced)")
+            forced_table_descriptions, forced_column_descriptions = extract_descriptions(catalog_columns)
             # Create unified content with just the NEW tags
             unified_sql_content = new_sql_content
             modified_sql_content = ""
             drop_sql_content = ""
             tag_stats = {
-                'new_tables': len(catalog_columns),
-                'new_columns': sum(len(data.get('columns', [])) for data in catalog_columns.values()),
+                'new_tables': sum(1 for data in catalog_columns.values() if data.get('table', {}).get('tagEntities')),
+                'new_columns': sum(
+                    1 for data in catalog_columns.values()
+                    for col in data.get('columns', []) if col.get('tagEntities')
+                ),
                 'modified_tables': 0,
                 'modified_columns': 0,
                 'removed_table_tags': 0,
-                'removed_column_tags': 0
+                'removed_column_tags': 0,
+                'new_table_descriptions': len(forced_table_descriptions),
+                'new_column_descriptions': len(forced_column_descriptions),
+                'modified_table_descriptions': 0,
+                'modified_column_descriptions': 0,
+                'removed_table_descriptions': 0,
+                'removed_column_descriptions': 0
             }
 
             logger.info(f"Forcing ALL tags as NEW: {tag_stats['new_tables']} tables, {tag_stats['new_columns']} columns")
+            logger.info(f"Forcing ALL descriptions as NEW: {tag_stats['new_table_descriptions']} tables, "
+                        f"{tag_stats['new_column_descriptions']} columns")
 
         elif is_full_run:
             logger.info("")
@@ -321,11 +356,16 @@ Examples:
                     logger.info(f"MODIFIED: {tag_stats['modified_tables']} tables, {tag_stats['modified_columns']} columns")
                 if tag_stats.get('removed_table_tags') > 0 or tag_stats.get('removed_column_tags') > 0:
                     logger.info(f"REMOVED: {tag_stats['removed_table_tags']} tables, {tag_stats['removed_column_tags']} columns")
+                new_desc = tag_stats.get('new_table_descriptions', 0) + tag_stats.get('new_column_descriptions', 0)
+                mod_desc = tag_stats.get('modified_table_descriptions', 0) + tag_stats.get('modified_column_descriptions', 0)
+                rem_desc = tag_stats.get('removed_table_descriptions', 0) + tag_stats.get('removed_column_descriptions', 0)
+                if new_desc or mod_desc or rem_desc:
+                    logger.info(f"DESCRIPTIONS: {new_desc} new, {mod_desc} modified, {rem_desc} removed")
 
             # Count DROP statements in unified content
             if unified_sql_content:
                 drop_lines = unified_sql_content.split('\n')
-                drop_count = len([s for s in drop_lines if "UNSET TAG" in s])
+                drop_count = len([s for s in drop_lines if "UNSET TAG" in s and not s.lstrip().startswith("--")])
         elif not is_full_run:
             logger.info("")
             logger.info("=" * 60)
@@ -357,7 +397,7 @@ Examples:
         logger.info("PROCESSING SUMMARY")
         logger.info("=" * 60)
         logger.info(f"Tables found: {len(snowflake_tables)}")
-        logger.info(f"Tables with tagged columns: {len(catalog_columns)}")
+        logger.info(f"Tables with tags or descriptions: {len(catalog_columns)}")
 
         if sql_statements:
             sql_lines = sql_statements.split('\n')
@@ -386,13 +426,13 @@ Examples:
         if output_files.get("sql_file"):
             logger.info("")
             logger.info(f"🔧 Complete current state SQL ready: {output_files['sql_file']}")
-            logger.info("   Run this SQL file in Snowflake to apply ALL current tags from catalog")
+            logger.info("   Run this SQL file in Snowflake to apply ALL current tags and descriptions from catalog")
 
         # Show the changes file if generated
         if output_files.get("unified_sql_file"):
             logger.info("")
             logger.info(f"📋 Changes since last full run ready: {output_files['unified_sql_file']}")
-            logger.info("   Contains DROP statements first (cleanup), then SET statements (updates)")
+            logger.info("   Contains DROP statements first (cleanup), then SET statements (updates), then description COMMENTs")
             logger.info("   Review DROP statements carefully before executing")
 
         # Collect stats for Slack
