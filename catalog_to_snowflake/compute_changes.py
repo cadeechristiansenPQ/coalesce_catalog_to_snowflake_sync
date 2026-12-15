@@ -13,6 +13,14 @@ from datetime import datetime
 from pathlib import Path
 
 from catalog_to_snowflake.generate_sql import escape_sql_value, format_snowflake_identifier, parse_tag_label
+from catalog_to_snowflake.generate_sql import (
+    comment_on_column_sql,
+    comment_on_object_sql,
+    extract_descriptions,
+    generate_current_description_statements,
+    unset_column_comment_sql,
+    unset_object_comment_sql,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -92,6 +100,27 @@ def load_previous_run_data(data_dir: str = "data") -> Tuple[Dict, str, Optional[
     except Exception as e:
         logger.error(f"Failed to load previous run data: {e}")
         return {}, "", None
+
+
+def extract_previous_catalog(previous_file_data: Dict) -> Dict:
+    """
+    Pull the catalog structure out of a saved run file (handles old and new formats)
+
+    Args:
+        previous_file_data: Parsed JSON from a previous catalog_tables_columns_*.json file
+
+    Returns:
+        {table_id: {"table": {...}, "columns": [...]}}, or {} for the oldest format
+    """
+    if not previous_file_data:
+        return {}
+    if "catalog_tables_columns" in previous_file_data:
+        return previous_file_data["catalog_tables_columns"]
+    if "catalog_columns" in previous_file_data:
+        return previous_file_data["catalog_columns"]
+    if "columns_by_table" in previous_file_data:
+        return {}
+    return previous_file_data
 
 
 def parse_timestamp(timestamp_value) -> Optional[datetime]:
@@ -505,8 +534,8 @@ def generate_modified_tags_sql(changes: Dict, previous_filename: str, last_run_t
                 tag_name = tag_key.replace(" ", "_").replace("-", "_").upper()
                 readable_timestamp = format_timestamp_for_comment(info.get('updated_at'))
                 timestamp_comment = f"  -- updatedAt: {readable_timestamp}" if readable_timestamp else ""
-                statements.append(f"ALTER TABLE {table}")
-                statements.append(f"    UNSET TAG {tag_name};{timestamp_comment}")
+                # Single line so the unified file can drop it cleanly (it lives in the DROP section)
+                statements.append(f"ALTER TABLE {table} UNSET TAG {tag_name};{timestamp_comment}")
 
             # Generate SET statements for added tags
             for tag_key, tag_value in sorted(info['added'].items()):
@@ -551,9 +580,8 @@ def generate_modified_tags_sql(changes: Dict, previous_filename: str, last_run_t
                     tag_name = tag_key.replace(" ", "_").replace("-", "_").upper()
                     readable_timestamp = format_timestamp_for_comment(info.get('updated_at'))
                     timestamp_comment = f"  -- updatedAt: {readable_timestamp}" if readable_timestamp else ""
-                    statements.append(f"ALTER TABLE {table}")
-                    statements.append(f"    ALTER COLUMN {column}")
-                    statements.append(f"        UNSET TAG {tag_name};{timestamp_comment}")
+                    # Single line so the unified file can drop it cleanly (it lives in the DROP section)
+                    statements.append(f"ALTER TABLE {table} ALTER COLUMN {column} UNSET TAG {tag_name};{timestamp_comment}")
 
                 # Generate SET statements for added tags
                 for tag_key, tag_value in sorted(info['added'].items()):
@@ -649,8 +677,8 @@ def generate_drop_tags_sql(changes: Dict, previous_filename: str, last_run_times
             statements.append(f"-- Tags to remove: {', '.join(sorted(tag_keys))}")
             for tag_key in sorted(tag_keys):
                 tag_name = tag_key.replace(" ", "_").replace("-", "_").upper()
-                statements.append(f"ALTER TABLE {table}")
-                statements.append(f"    UNSET TAG {tag_name};")
+                # Single line so the unified file keeps the full statement
+                statements.append(f"ALTER TABLE {table} UNSET TAG {tag_name};")
             statements.append("")
 
     # Generate DROP statements for column tags
@@ -680,9 +708,8 @@ def generate_drop_tags_sql(changes: Dict, previous_filename: str, last_run_times
                 statements.append(f"-- Tags to remove: {', '.join(sorted(tag_keys))}")
                 for tag_key in sorted(tag_keys):
                     tag_name = tag_key.replace(" ", "_").replace("-", "_").upper()
-                    statements.append(f"ALTER TABLE {table}")
-                    statements.append(f"    ALTER COLUMN {column}")
-                    statements.append(f"        UNSET TAG {tag_name};")
+                    # Single line so the unified file keeps the full statement
+                    statements.append(f"ALTER TABLE {table} ALTER COLUMN {column} UNSET TAG {tag_name};")
                 statements.append("")
 
     # Count actual DROP statements
@@ -843,6 +870,116 @@ def process_drop_tags(current_catalog_columns: Dict, data_dir: str = "data") -> 
     return drop_sql, drop_count
 
 
+# ============================================================
+# DESCRIPTION CHANGES
+# ============================================================
+
+def compute_description_changes(previous_data: Dict, current_data: Dict) -> Dict:
+    """
+    Compare descriptions between the previous and current run
+
+    Args:
+        previous_data: Previous run's catalog data
+        current_data: Current run's catalog data
+
+    Returns:
+        {"tables": {"new": {}, "modified": {}, "removed": {}},
+         "columns": {"new": {}, "modified": {}, "removed": {}}}
+    """
+    prev_tables, prev_columns = extract_descriptions(previous_data)
+    curr_tables, curr_columns = extract_descriptions(current_data)
+
+    def diff(prev: Dict, curr: Dict) -> Dict:
+        result = {"new": {}, "modified": {}, "removed": {}}
+        for key, (description, object_type) in curr.items():
+            if key not in prev:
+                result["new"][key] = (description, object_type)
+            elif prev[key][0] != description:
+                result["modified"][key] = (description, object_type)
+        for key, (description, object_type) in prev.items():
+            if key not in curr:
+                result["removed"][key] = (description, object_type)
+        return result
+
+    return {
+        "tables": diff(prev_tables, curr_tables),
+        "columns": diff(prev_columns, curr_columns),
+    }
+
+
+def description_change_stats(changes: Dict) -> Dict:
+    """Flatten description changes into counts for reports and Slack"""
+    return {
+        "new_table_descriptions": len(changes["tables"]["new"]),
+        "modified_table_descriptions": len(changes["tables"]["modified"]),
+        "removed_table_descriptions": len(changes["tables"]["removed"]),
+        "new_column_descriptions": len(changes["columns"]["new"]),
+        "modified_column_descriptions": len(changes["columns"]["modified"]),
+        "removed_column_descriptions": len(changes["columns"]["removed"]),
+    }
+
+
+def generate_description_change_statements(changes: Dict) -> List[str]:
+    """
+    Generate SQL lines for description changes since the last run.
+    New and modified descriptions get COMMENT statements. Removed descriptions are
+    written as commented-out UNSET statements so nothing is cleared without review.
+
+    Args:
+        changes: Output of compute_description_changes
+
+    Returns:
+        List of SQL lines (empty if there are no changes)
+    """
+    tables = changes["tables"]
+    columns = changes["columns"]
+
+    set_tables = {**tables["new"], **tables["modified"]}
+    set_columns = {**columns["new"], **columns["modified"]}
+
+    if not (set_tables or set_columns or tables["removed"] or columns["removed"]):
+        return []
+
+    lines = []
+
+    if set_tables or set_columns:
+        lines.extend([
+            "-- ---------- NEW AND MODIFIED DESCRIPTIONS ----------",
+            "",
+        ])
+        columns_by_table: Dict[str, List[Tuple[str, str]]] = {}
+        for (table, column), (description, _) in set_columns.items():
+            columns_by_table.setdefault(table, []).append((column, description))
+
+        for table in sorted(set(set_tables) | set(columns_by_table)):
+            lines.append(f"-- Description: {table}")
+            if table in set_tables:
+                description, object_type = set_tables[table]
+                status = "new" if table in tables["new"] else "modified"
+                lines.append(f"-- Table description ({status})")
+                lines.append(comment_on_object_sql(object_type, table, description))
+            for column, description in sorted(columns_by_table.get(table, [])):
+                status = "new" if (table, column) in columns["new"] else "modified"
+                lines.append(f"-- Column {column} description ({status})")
+                lines.append(comment_on_column_sql(table, column, description))
+            lines.append("")
+
+    if tables["removed"] or columns["removed"]:
+        lines.extend([
+            "-- ---------- REMOVED DESCRIPTIONS (review before uncommenting) ----------",
+            "-- These descriptions were in the previous run but are gone or now match the source.",
+            "-- Uncommenting clears the Snowflake comment, including any comment set outside Catalog.",
+            "",
+        ])
+        for table, (_, object_type) in sorted(tables["removed"].items()):
+            lines.append(f"-- {unset_object_comment_sql(object_type, table)}")
+        for (table, column), (_, object_type) in sorted(columns["removed"].items()):
+            lines.append(f"-- {unset_column_comment_sql(object_type, table, column)}")
+        lines.append("")
+
+    return lines
+
+
 def generate_unified_change_sql(current_catalog_columns: Dict, data_dir: str = "data") -> Tuple[str, Dict]:
     """
     Generate a single unified SQL file with DROP statements first, then all SET statements
@@ -866,6 +1003,22 @@ def generate_unified_change_sql(current_catalog_columns: Dict, data_dir: str = "
     # Get the changes using existing logic
     new_sql, modified_sql, drop_sql, stats = process_tag_changes(current_catalog_columns, data_dir)
 
+    # Description changes since the previous run
+    description_changes = compute_description_changes(
+        extract_previous_catalog(previous_file_data), current_catalog_columns
+    )
+    description_stats = description_change_stats(description_changes)
+    stats.update(description_stats)
+    description_lines = generate_description_change_statements(description_changes)
+
+    logger.info("Description change analysis complete:")
+    logger.info(f"  • New table descriptions: {description_stats['new_table_descriptions']}")
+    logger.info(f"  • Modified table descriptions: {description_stats['modified_table_descriptions']}")
+    logger.info(f"  • Removed table descriptions: {description_stats['removed_table_descriptions']}")
+    logger.info(f"  • New column descriptions: {description_stats['new_column_descriptions']}")
+    logger.info(f"  • Modified column descriptions: {description_stats['modified_column_descriptions']}")
+    logger.info(f"  • Removed column descriptions: {description_stats['removed_column_descriptions']}")
+
     statements = []
 
     # Header
@@ -884,13 +1037,17 @@ def generate_unified_change_sql(current_catalog_columns: Dict, data_dir: str = "
     statements.append(f"--   Modified columns: {stats['modified_columns']}")
     statements.append(f"--   Tables with removed tags: {stats['removed_table_tags']}")
     statements.append(f"--   Columns with removed tags: {stats['removed_column_tags']}")
+    statements.append(f"--   New/modified table descriptions: {stats['new_table_descriptions'] + stats['modified_table_descriptions']}")
+    statements.append(f"--   New/modified column descriptions: {stats['new_column_descriptions'] + stats['modified_column_descriptions']}")
+    statements.append(f"--   Removed descriptions (commented out): {stats['removed_table_descriptions'] + stats['removed_column_descriptions']}")
     statements.append("")
 
     # Section 1: DROP statements (cleanup first)
     drop_lines = drop_sql.split('\n') if drop_sql else []
     drop_statements = [line for line in drop_lines if 'UNSET TAG' in line or (line.startswith('--') and 'DROP' not in line and 'End of' not in line)]
 
-    if any('UNSET TAG' in line for line in drop_statements):
+    # Only real UNSET statements count (the DROP script's footer comment also mentions "UNSET TAG")
+    if any('UNSET TAG' in line and not line.lstrip().startswith('--') for line in drop_statements):
         statements.append("-- ============================================================")
         statements.append("-- SECTION 1: DROP/UNSET TAGS (Cleanup)")
         statements.append("-- Review carefully before executing")
@@ -964,6 +1121,14 @@ def generate_unified_change_sql(current_catalog_columns: Dict, data_dir: str = "
         if current_table:  # Add final spacing if we had content
             statements.append("")
 
+    # Section 3: Descriptions (COMMENT statements)
+    if description_lines:
+        statements.append("-- ============================================================")
+        statements.append("-- SECTION 3: DESCRIPTIONS (COMMENT statements)")
+        statements.append("-- ============================================================")
+        statements.append("")
+        statements.extend(description_lines)
+
     # Footer
     statements.append("")
     statements.append("-- ============================================================")
@@ -1000,7 +1165,7 @@ def create_new_tags_sql(catalog_columns: Dict[str, Dict], previous_timestamp: st
 
     header.extend([
         "",
-        "-- NOTICE: This file contains ALL current tags as NEW tags",
+        "-- NOTICE: This file contains ALL current tags and descriptions as NEW",
         "-- Use this for initial setup or complete tag refresh",
         "",
         "-- ============================================================",
@@ -1092,6 +1257,12 @@ def create_new_tags_sql(catalog_columns: Dict[str, Dict], previous_timestamp: st
         if table_has_tags:
             statements.extend(table_statements)
 
+    # Descriptions (all current descriptions treated as new)
+    description_statements, description_stats = generate_current_description_statements(catalog_columns)
+    if description_statements:
+        statements.append("")
+        statements.extend(description_statements)
+
     # Footer
     footer = [
         "",
@@ -1100,6 +1271,8 @@ def create_new_tags_sql(catalog_columns: Dict[str, Dict], previous_timestamp: st
         f"--   Tables with tags: {table_count}",
         f"--   Columns with tags: {column_count}",
         f"--   Total entities: {table_count + column_count}",
+        f"--   Table/view descriptions: {description_stats['table_descriptions']}",
+        f"--   Column descriptions: {description_stats['column_descriptions']}",
         "-- ============================================================",
         "-- End of forced NEW tags script"
     ]
