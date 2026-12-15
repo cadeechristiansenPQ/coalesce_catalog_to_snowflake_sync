@@ -39,6 +39,10 @@ def fetch_snowflake_tables(client: CatalogAPIClient, warehouse_id: str, limit: i
                 id
                 name
                 tableType
+                descriptionRaw
+                externalDescription
+                externalDescriptionSource
+                isDescriptionGenerated
                 createdAt
                 updatedAt
                 deletedAt
@@ -111,6 +115,10 @@ def fetch_table_by_id(client: CatalogAPIClient, table_id: str) -> Optional[Dict]
                 id
                 name
                 tableType
+                descriptionRaw
+                externalDescription
+                externalDescriptionSource
+                isDescriptionGenerated
                 createdAt
                 updatedAt
                 deletedAt
