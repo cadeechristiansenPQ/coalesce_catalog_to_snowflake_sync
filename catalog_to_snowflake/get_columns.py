@@ -6,8 +6,24 @@ Module to fetch columns from Coalesce Catalog
 import logging
 from typing import List, Dict
 from .catalog_api_client import CatalogAPIClient
+from .generate_sql import get_sync_description
 
 logger = logging.getLogger(__name__)
+
+
+def has_tags(entity: Dict) -> bool:
+    """Return True if a table or column has at least one tag"""
+    return bool(entity.get("tagEntities"))
+
+
+def should_keep_column(column: Dict) -> bool:
+    """Keep columns that have tags or a Catalog description to sync"""
+    return has_tags(column) or bool(get_sync_description(column))
+
+
+def should_keep_table(table: Dict) -> bool:
+    """Keep tables that have table-level tags or a Catalog description to sync"""
+    return has_tags(table) or bool(get_sync_description(table))
 
 
 def fetch_columns_for_table(client: CatalogAPIClient, table_id: str, table_name: str = "") -> List[Dict]:
@@ -39,6 +55,10 @@ def fetch_columns_for_table(client: CatalogAPIClient, table_id: str, table_name:
                 id
                 name
                 tableId
+                descriptionRaw
+                externalDescription
+                externalDescriptionSource
+                isDescriptionGenerated
                 createdAt
                 updatedAt
                 deletedAt
@@ -89,16 +109,15 @@ def fetch_columns_for_table(client: CatalogAPIClient, table_id: str, table_name:
             logger.error(f"  Failed to fetch columns for table {table_id}: {e}")
             break
 
-    # Filter for columns with tags
-    columns_with_tags = [
-        col for col in all_columns
-        if col.get("tagEntities") and len(col.get("tagEntities", [])) > 0
-    ]
+    # Filter for columns with tags or descriptions to sync
+    columns_to_sync = [col for col in all_columns if should_keep_column(col)]
 
-    if columns_with_tags:
-        logger.info(f"    ✓ Found {len(columns_with_tags)} columns with tags")
+    if columns_to_sync:
+        tagged = sum(1 for col in columns_to_sync if has_tags(col))
+        described = sum(1 for col in columns_to_sync if get_sync_description(col))
+        logger.info(f"    ✓ Found {tagged} columns with tags, {described} with descriptions")
 
-    return columns_with_tags
+    return columns_to_sync
 
 
 def fetch_columns_for_tables_batch(client: CatalogAPIClient, table_ids: List[str], table_names_map: Dict[str, str] = None) -> Dict[str, List[Dict]]:
@@ -133,6 +152,10 @@ def fetch_columns_for_tables_batch(client: CatalogAPIClient, table_ids: List[str
                 id
                 name
                 tableId
+                descriptionRaw
+                externalDescription
+                externalDescriptionSource
+                isDescriptionGenerated
                 createdAt
                 updatedAt
                 deletedAt
@@ -186,23 +209,26 @@ def fetch_columns_for_tables_batch(client: CatalogAPIClient, table_ids: List[str
             logger.error(f"  Failed to fetch columns batch: {e}")
             return {}
 
-    # Group columns by table ID and filter for columns with tags
+    # Group columns by table ID and keep columns with tags or descriptions to sync
     columns_by_table = {}
     for col in all_columns:
         table_id = col.get("tableId")
-        if table_id and col.get("tagEntities") and len(col.get("tagEntities", [])) > 0:
+        if table_id and should_keep_column(col):
             if table_id not in columns_by_table:
                 columns_by_table[table_id] = []
             columns_by_table[table_id].append(col)
 
     # Log results
     logger.info(f"  ✓ Fetched {len(all_columns)} total columns")
-    logger.info(f"  ✓ Found {sum(len(cols) for cols in columns_by_table.values())} columns with tags across {len(columns_by_table)} tables")
+    kept = [col for cols in columns_by_table.values() for col in cols]
+    tagged = sum(1 for col in kept if has_tags(col))
+    described = sum(1 for col in kept if get_sync_description(col))
+    logger.info(f"  ✓ Found {tagged} columns with tags and {described} columns with descriptions across {len(columns_by_table)} tables")
 
     if table_names_map:
         for table_id, columns in columns_by_table.items():
             if table_id in table_names_map:
-                logger.info(f"    • {table_names_map[table_id]}: {len(columns)} tagged columns")
+                logger.info(f"    • {table_names_map[table_id]}: {len(columns)} columns with tags or descriptions")
 
     return columns_by_table
 
@@ -221,7 +247,7 @@ def process_tables_for_columns(client: CatalogAPIClient, tables: List[Dict], tab
         use_batch: Whether to use batch fetching (default: True)
 
     Returns:
-        Dictionary mapping table IDs to their columns with tags
+        Dictionary mapping table IDs to their table info and columns with tags or descriptions
     """
     # Filter tables if specific IDs provided
     if table_ids:
@@ -288,17 +314,19 @@ def process_tables_for_columns(client: CatalogAPIClient, tables: List[Dict], tab
                         "columns": columns
                     }
 
-            # Also include tables that have table-level tags but no column tags
+            # Also include tables with table-level tags or a description but no qualifying columns
             for table in batch_tables:
                 table_id = table.get("id")
-                if table_id not in catalog_columns:
-                    table_tag_entities = table.get("tagEntities", [])
-                    if table_tag_entities:
-                        catalog_columns[table_id] = {
-                            "table": table,
-                            "columns": []
-                        }
-                        logger.info(f"    + {table_names_map.get(table_id, table_id)}: {len(table_tag_entities)} table-level tags (no column tags)")
+                if table_id not in catalog_columns and should_keep_table(table):
+                    catalog_columns[table_id] = {
+                        "table": table,
+                        "columns": []
+                    }
+                    logger.info(
+                        f"    + {table_names_map.get(table_id, table_id)}: "
+                        f"{len(table.get('tagEntities', []) or [])} table-level tags"
+                        f"{', has description' if get_sync_description(table) else ''} (no column tags/descriptions)"
+                    )
     else:
         # Use original sequential processing
         for i, table in enumerate(tables_to_process, 1):
@@ -311,20 +339,20 @@ def process_tables_for_columns(client: CatalogAPIClient, tables: List[Dict], tab
             logger.info("")
             logger.info(f"[{i}/{len(tables_to_process)}] Processing: {full_name}")
 
-            # Get columns with tags
-            columns_with_tags = fetch_columns_for_table(client, table_id, full_name)
+            # Get columns with tags or descriptions
+            columns_to_sync = fetch_columns_for_table(client, table_id, full_name)
 
-            if columns_with_tags:
+            if columns_to_sync:
                 catalog_columns[table_id] = {
                     "table": table,
-                    "columns": columns_with_tags
+                    "columns": columns_to_sync
                 }
-            elif table.get("tagEntities"):
-                # Include tables with table-level tags even if no column tags
+            elif should_keep_table(table):
+                # Include tables with table-level tags or a description even if no columns qualify
                 catalog_columns[table_id] = {
                     "table": table,
                     "columns": []
                 }
-                logger.info(f"    + Table has {len(table.get('tagEntities', []))} table-level tags (no column tags)")
+                logger.info(f"    + Table has {len(table.get('tagEntities', []) or [])} table-level tags or a description (no column tags/descriptions)")
 
     return catalog_columns
