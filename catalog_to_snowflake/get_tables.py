@@ -72,7 +72,7 @@ def fetch_snowflake_tables(client: CatalogAPIClient, warehouse_id: str, limit: i
     variables = {
         "warehouseId": warehouse_id,
         "limit": limit,
-        "": 
+        "page": page
     }
 
     try:
